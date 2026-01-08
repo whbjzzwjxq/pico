@@ -99,3 +99,102 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryLocalChip;
+    use crate::machine::chip::ChipBehavior;
+    use crate::machine::folder::SymbolicConstraintFolder;
+    use p3_air::Air;
+    use p3_air::AirBuilder;
+    use p3_air::BaseAir;
+    use p3_baby_bear::BabyBear;
+    use p3_field::FieldAlgebra;
+    use p3_matrix::Matrix;
+    use p3_uni_stark::SymbolicExpression;
+
+    /// PoC: `MemoryLocal` uses `is_real` as lookup multiplicity, but the AIR does not constrain
+    /// `is_real` to be boolean. This test intentionally FAILS on the current implementation to
+    /// expose the soundness issue.
+    ///
+    /// Run:
+    /// `cargo test -p pico-vm poc_memory_local_is_real_not_boolean_constrained -- --nocapture`
+    #[test]
+    fn poc_memory_local_is_real_not_boolean_constrained() {
+        let chip = MemoryLocalChip::<BabyBear>::default();
+
+        // Build a symbolic AIR builder so we can inspect the exact constraint AST.
+        let mut builder =
+            SymbolicConstraintFolder::<BabyBear>::new(chip.preprocessed_width(), chip.width());
+
+        // Grab the `is_real` variable (first entry in the packed row) so we can search for a
+        // boolean constraint specifically on it.
+        let (is_real_entry, is_real_index) = {
+            use crate::chips::chips::riscv_memory::local::columns::MemoryLocalCols;
+            use std::borrow::Borrow;
+
+            let main = builder.main();
+            let local = main.row_slice(0);
+            let local: &MemoryLocalCols<_> = (*local).borrow();
+            let v = local.memory_local_entries[0].is_real;
+            (v.entry, v.index)
+        };
+
+        chip.eval(&mut builder);
+        let constraints = builder.constraints();
+
+        // Sanity: the chip does emit lookups, and their multiplicities depend on `is_real`.
+        let (looking, looked) = {
+            let mut builder =
+                SymbolicConstraintFolder::<BabyBear>::new(chip.preprocessed_width(), chip.width());
+            chip.eval(&mut builder);
+            builder.lookups()
+        };
+        assert!(
+            !looking.is_empty() || !looked.is_empty(),
+            "expected MemoryLocal to emit lookups; otherwise this PoC is not meaningful"
+        );
+
+        // Helper predicates over the symbolic AST.
+        fn is_var<F: Copy>(
+            e: &SymbolicExpression<F>,
+            entry: p3_uni_stark::Entry,
+            index: usize,
+        ) -> bool {
+            matches!(e, SymbolicExpression::Variable(v) if v.entry == entry && v.index == index)
+        }
+
+        fn is_const<F: Copy + PartialEq>(e: &SymbolicExpression<F>, c: F) -> bool {
+            matches!(e, SymbolicExpression::Constant(x) if *x == c)
+        }
+
+        fn is_var_minus_one<F: Copy + PartialEq>(
+            e: &SymbolicExpression<F>,
+            entry: p3_uni_stark::Entry,
+            index: usize,
+            one: F,
+        ) -> bool {
+            match e {
+                SymbolicExpression::Sub { x, y, .. } => is_var(x, entry, index) && is_const(y, one),
+                _ => false,
+            }
+        }
+
+        // Detect the canonical `assert_bool(is_real)` pattern: `is_real * (is_real - 1) = 0`.
+        let has_is_real_bool_constraint = constraints.iter().any(|c| match c {
+            SymbolicExpression::Mul { x, y, .. } => {
+                (is_var(x, is_real_entry, is_real_index)
+                    && is_var_minus_one(y, is_real_entry, is_real_index, BabyBear::ONE))
+                    || (is_var(y, is_real_entry, is_real_index)
+                        && is_var_minus_one(x, is_real_entry, is_real_index, BabyBear::ONE))
+            }
+            _ => false,
+        });
+
+        assert!(
+            has_is_real_bool_constraint,
+            "PoC triggered: `MemoryLocal` does not boolean-constrain `is_real` (missing `is_real*(is_real-1)=0`), \
+             yet `is_real` is used as lookup multiplicity"
+        );
+    }
+}
