@@ -1565,6 +1565,7 @@ mod tests {
     use super::{Program, RiscvEmulator};
     use crate::{
         compiler::riscv::compiler::{Compiler, SourceType},
+        compiler::riscv::{instruction::Instruction, opcode::Opcode, register::Register},
         configs::stark_config::KoalaBearPoseidon2,
         emulator::{opts::EmulatorOpts, stdin::EmulatorStdin},
     };
@@ -1617,5 +1618,52 @@ mod tests {
         let (stdin, _) = stdin.finalize();
         emulator.run(Some(stdin)).unwrap();
         // println!("{:x?}", emulator.state.public_values_stream)
+    }
+
+    /// PoC: The Pico zkVM maps architectural registers into the same address space as memory.
+    /// This lets a normal store instruction write to the shadowed register file.
+    ///
+    /// In particular, `%x0` is required by the RISC-V spec to be immutable and always read as zero,
+    /// but a store to address `0` aliases `%x0` and can mutate it.
+    ///
+    /// This test intentionally FAILS on the current implementation to expose the bug.
+    ///
+    /// Run:
+    /// `cargo test -p pico-vm poc_zero_register_shadow_state_write_bypass -- --nocapture`
+    #[test]
+    fn poc_zero_register_shadow_state_write_bypass() {
+        // Program:
+        //   x1 = 0
+        //   x2 = 0x01020304
+        //   *(u32*)0 = x2      // writes to the register-shadow region; aliases x0
+        //   ecall (HALT)
+        //
+        // NOTE: Pico encodes ADD/ADDI as Opcode::ADD with imm flags; we use the I-type form.
+        let pc_start = 0x1000;
+        let pc_base = 0x1000;
+        let instructions = vec![
+            // addi x1, x0, 0
+            Instruction::new(Opcode::ADD, 1, 0, 0, false, true),
+            // addi x2, x0, 0x01020304
+            Instruction::new(Opcode::ADD, 2, 0, 0x0102_0304, false, true),
+            // sw x2, 0(x1)
+            // Pico S-type encoding uses (op_a=value_reg, op_b=base_reg, op_c=imm).
+            Instruction::new(Opcode::SW, 2, 1, 0, false, true),
+            // ecall (HALT since x5 defaults to 0)
+            Instruction::new(Opcode::ECALL, 0, 0, 0, true, true),
+        ];
+
+        let program = Arc::new(Program::new(instructions, pc_start, pc_base));
+        let mut emulator = RiscvEmulator::new_single::<BabyBear>(program, EmulatorOpts::default(), None);
+        emulator.run(None).unwrap();
+
+        // Spec invariant: x0 must be immutable and always zero.
+        // Current behavior (BUG): the store above mutates memory[0], which aliases x0.
+        let x0 = emulator.register(Register::X0);
+        assert_eq!(
+            x0, 0,
+            "BUG: x0 was modified via a plain memory store to address 0 (shadow register alias). x0={:#x}",
+            x0
+        );
     }
 }
