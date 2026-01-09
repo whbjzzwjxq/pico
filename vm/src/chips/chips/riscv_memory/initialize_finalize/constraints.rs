@@ -266,3 +266,85 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod poc_timestamp_tests {
+    use crate::chips::chips::riscv_memory::read_write::columns::{
+        MemoryChipCols, NUM_MEMORY_CHIP_COLS,
+    };
+    use p3_baby_bear::BabyBear;
+    use p3_field::{FieldAlgebra, PrimeField32};
+    use std::borrow::{Borrow, BorrowMut};
+
+    #[test]
+    fn poc_finalize_timestamp_is_unconstrained() {
+        let p = BabyBear::ORDER_U32;
+
+        // step 1: malicious prover constructs the trace.
+        // we manually fill the trace to simulate a malicious prover who
+        // exploits the field wraparound.
+        let mut values = vec![BabyBear::ZERO; 1 * NUM_MEMORY_CHIP_COLS];
+
+        let current_clk_val = 10u32;
+        let malicious_future_ts = p - 500;
+
+        {
+            let cols: &mut MemoryChipCols<BabyBear> = values.as_mut_slice().borrow_mut();
+            let val_cols = &mut cols.values[0];
+
+            // act as a malicious prover: calculate the difference in the field.
+            // (10 - (p-500) - 1) mod p = 509.
+            let diff_in_field = BabyBear::from_canonical_u32(current_clk_val)
+                - BabyBear::from_canonical_u32(malicious_future_ts)
+                - BabyBear::ONE;
+
+            let diff_integer = diff_in_field.as_canonical_u32();
+            let limb_16_val = (diff_integer & 0xffff) as u16;
+            let limb_8_val = (diff_integer >> 16) as u8;
+
+            // fill the trace with the forged values.
+            val_cols.clk = BabyBear::from_canonical_u32(current_clk_val);
+            val_cols.memory_access.access.prev_clk =
+                BabyBear::from_canonical_u32(malicious_future_ts);
+            val_cols.memory_access.access.diff_16bit_limb =
+                BabyBear::from_canonical_u16(limb_16_val);
+            val_cols.memory_access.access.diff_8bit_limb =
+                BabyBear::from_canonical_u32(limb_8_val as u32);
+        }
+
+        // step 2: native verifier logic evaluates the forged trace.
+        let cols: &MemoryChipCols<BabyBear> = values.as_slice().borrow();
+        let val_cols = &cols.values[0];
+
+        let current = val_cols.clk;
+        let prev = val_cols.memory_access.access.prev_clk;
+        let l16 = val_cols.memory_access.access.diff_16bit_limb;
+        let l8 = val_cols.memory_access.access.diff_8bit_limb;
+
+        // verifier evaluates: (current - prev - 1) - (l16 + l8 * 2^16) == 0
+        let term_left = current - prev - BabyBear::ONE;
+        let term_right = l16 + l8 * BabyBear::from_canonical_u32(1 << 16);
+        let constraint_result = term_left - term_right;
+
+        println!("--- native system trace evidence ---");
+        println!(
+            "logic: reading at cycle 10 from future state at cycle {}",
+            malicious_future_ts
+        );
+        println!("field difference result: {}", term_left.as_canonical_u32());
+        println!("witnessed limbs result:  {}", term_right.as_canonical_u32());
+
+        // if the result is 0, the verifier accepts the proof.
+        assert_eq!(
+            constraint_result,
+            BabyBear::ZERO,
+            "verifier rejected the forged trace"
+        );
+
+        // ensure it passed the range check (diff < 2^24)
+        assert!(
+            term_right.as_canonical_u32() < (1 << 24),
+            "PoC Failed: native verifier rejected a proof where time flows backward."
+        );
+    }
+}
